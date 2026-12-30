@@ -4,6 +4,7 @@ const cors = require('cors');
 const Stripe = require('stripe');
 const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
 dotenv.config();
+
 const app = express();
 const port = process.env.PORT || 5000;
 
@@ -13,12 +14,37 @@ const stripe = process.env.STRIPE_SECRET_KEY
 
 app.use(cors());
 
-// MongoDB collections
-let organizationCollection;
-let eventsCollection;
-let usersCollection;
-let bookingCollection;
-let paymentCollection;
+
+// ======================================
+// MONGODB (পরিবর্তিত: সব উপরে, run() ছাড়া)
+// ======================================
+
+const client = new MongoClient(process.env.MONGODB_URI, {
+  serverApi: {
+    version: ServerApiVersion.v1,
+    strict: true,
+    deprecationErrors: true,
+  },
+});
+
+
+
+const db = client.db('ticketo');
+const organizationCollection = db.collection('organizations');
+const eventsCollection = db.collection('events');
+const usersCollection = db.collection('user'); // Better Auth user collection
+const bookingCollection = db.collection('bookings');
+const paymentCollection = db.collection('payments');
+
+// Index তৈরি হবে ব্যাকগ্রাউন্ডে, রুট আটকাবে না
+const uniqueSession = {
+  unique: true,
+  partialFilterExpression: { stripeSessionId: { $type: 'string' } },
+};
+Promise.all([
+  paymentCollection.createIndex({ stripeSessionId: 1 }, uniqueSession),
+  bookingCollection.createIndex({ stripeSessionId: 1 }, uniqueSession),
+]).catch((error) => console.error('INDEX ERROR:', error));
 
 const getTransactionId = (session) =>
   typeof session.payment_intent === 'string'
@@ -48,9 +74,7 @@ app.post(
         );
       } catch (error) {
         console.error('STRIPE SIGNATURE ERROR:', error.message);
-        return res.status(400).send({
-          message: 'Invalid Stripe webhook signature',
-        });
+        return res.status(400).send({ message: 'Invalid Stripe webhook signature' });
       }
 
       if (stripeEvent.type === 'checkout.session.completed') {
@@ -87,9 +111,7 @@ app.post(
           );
 
           if (userResult.matchedCount === 0) {
-            return res.status(500).send({
-              message: 'Organizer account not found',
-            });
+            return res.status(500).send({ message: 'Organizer account not found' });
           }
 
           await paymentCollection.insertOne({
@@ -121,9 +143,7 @@ app.post(
             session.mode !== 'payment' ||
             session.currency !== 'usd'
           ) {
-            return res.status(400).send({
-              message: 'Invalid event ticket payment',
-            });
+            return res.status(400).send({ message: 'Invalid event ticket payment' });
           }
 
           const payment = await paymentCollection.findOne({
@@ -132,9 +152,7 @@ app.post(
           });
 
           if (!payment) {
-            return res.status(404).send({
-              message: 'Booking payment record not found',
-            });
+            return res.status(404).send({ message: 'Booking payment record not found' });
           }
 
           if (
@@ -168,21 +186,10 @@ app.post(
 
           await paymentCollection.updateOne(
             { stripeSessionId: session.id, paymentStatus: 'pending' },
-            {
-              $set: {
-                paymentStatus: 'paid',
-                transactionId,
-                paidAt: new Date(),
-              },
-            }
+            { $set: { paymentStatus: 'paid', transactionId, paidAt: new Date() } }
           );
 
-          console.log(
-            'EVENT BOOKING PAYMENT SUCCESS:',
-            attendeeEmail,
-            eventId,
-            ticketQuantity
-          );
+          console.log('EVENT BOOKING PAYMENT SUCCESS:', attendeeEmail, eventId, ticketQuantity);
         }
       }
 
@@ -311,18 +318,11 @@ app.post('/api/stripe/create-event-checkout', async (req, res) => {
 
     const attendee = await usersCollection.findOne({ email: attendeeEmail });
 
-    if (
-      !attendee ||
-      String(attendee.role || '').toLowerCase() !== 'attendee'
-    ) {
-      return res.status(403).send({
-        message: 'Only attendees can book tickets',
-      });
+    if (!attendee || String(attendee.role || '').toLowerCase() !== 'attendee') {
+      return res.status(403).send({ message: 'Only attendees can book tickets' });
     }
 
-    const event = await eventsCollection.findOne({
-      _id: new ObjectId(eventId),
-    });
+    const event = await eventsCollection.findOne({ _id: new ObjectId(eventId) });
 
     if (!event) {
       return res.status(404).send({ message: 'Event not found' });
@@ -338,10 +338,7 @@ app.post('/api/stripe/create-event-checkout', async (req, res) => {
 
     // Reserve tickets atomically to prevent overselling
     const seatUpdate = await eventsCollection.updateOne(
-      {
-        _id: new ObjectId(eventId),
-        availableSeats: { $gte: ticketQuantity },
-      },
+      { _id: new ObjectId(eventId), availableSeats: { $gte: ticketQuantity } },
       { $inc: { availableSeats: -ticketQuantity } }
     );
 
@@ -414,9 +411,7 @@ app.post('/api/stripe/create-event-checkout', async (req, res) => {
       );
     }
 
-    return res.status(500).send({
-      message: 'Could not create event checkout session',
-    });
+    return res.status(500).send({ message: 'Could not create event checkout session' });
   }
 });
 
@@ -442,281 +437,230 @@ app.get('/api/users/premium/:email', async (req, res) => {
   }
 });
 
-// ======================================
-// MONGODB CONNECTION
-// ======================================
+// ---------- ORGANIZER OVERVIEW ----------
+app.get('/api/organizer/overview/:email', async (req, res) => {
+  try {
+    const { email } = req.params;
 
-const client = new MongoClient(process.env.MONGODB_URI, {
-  serverApi: {
-    version: ServerApiVersion.v1,
-    strict: true,
-    deprecationErrors: true,
-  },
+    const events = await eventsCollection
+      .find({ $or: [{ organizerEmail: email }, { organizationEmail: email }] })
+      .project({ _id: 1 })
+      .toArray();
+
+    const totalEvents = events.length;
+
+    if (totalEvents === 0) {
+      return res.send({
+        totalEvents: 0,
+        totalAttendees: 0,
+        totalSoldTickets: 0,
+        totalRevenue: 0,
+      });
+    }
+
+    const eventIds = events.map((event) => event._id.toString());
+
+    const bookings = await bookingCollection
+      .find({ evetId: { $in: eventIds } })
+      .toArray();
+
+    const paidBookings = bookings.filter(
+      (booking) => String(booking.paymentStatus || '').toLowerCase() === 'paid'
+    );
+
+    const totalSoldTickets = paidBookings.reduce(
+      (total, booking) => total + (Number(booking.quantity) || 0),
+      0
+    );
+
+    const uniqueAttendees = new Set(
+      paidBookings
+        .map((booking) => booking.attendeeEmail?.toLowerCase())
+        .filter(Boolean)
+    );
+
+    const totalRevenue = paidBookings.reduce((total, booking) => {
+      const amount = Number(String(booking.amount ?? 0).replace(/[$,]/g, ''));
+      return total + (Number.isFinite(amount) ? amount : 0);
+    }, 0);
+
+    return res.send({
+      totalEvents,
+      totalAttendees: uniqueAttendees.size,
+      totalSoldTickets,
+      totalRevenue: Number(totalRevenue.toFixed(2)),
+    });
+  } catch (error) {
+    console.error('ORGANIZER OVERVIEW ERROR:', error);
+    return res.status(500).send({
+      message: 'Failed to load organizer overview statistics',
+    });
+  }
 });
 
-async function run() {
+// ---------- ORGANIZATIONS ----------
+app.get('/api/organization/:email', async (req, res) => {
   try {
-    const db = client.db('ticketo');
+    const result = await organizationCollection.findOne({
+      organizerEmail: req.params.email,
+    });
+    res.send(result);
+  } catch (error) {
+    console.error('GET ORGANIZATION ERROR:', error);
+    res.status(500).send({ message: 'Failed to load organization' });
+  }
+});
 
-    organizationCollection = db.collection('organizations');
-    eventsCollection = db.collection('events');
-    usersCollection = db.collection('user'); // Better Auth user collection
-    bookingCollection = db.collection('bookings');
-    paymentCollection = db.collection('payments');
+app.post('/api/organizations', async (req, res) => {
+  try {
+    const { organizationName, logo, website, description, organizerEmail } = req.body;
 
-    const uniqueSession = {
-      unique: true,
-      partialFilterExpression: { stripeSessionId: { $type: 'string' } },
-    };
-    await paymentCollection.createIndex({ stripeSessionId: 1 }, uniqueSession);
-    await bookingCollection.createIndex({ stripeSessionId: 1 }, uniqueSession);
-
-    // ---------- ORGANIZER OVERVIEW ----------
-    app.get('/api/organizer/overview/:email', async (req, res) => {
-      try {
-        const { email } = req.params;
-
-        const events = await eventsCollection
-          .find({
-            $or: [{ organizerEmail: email }, { organizationEmail: email }],
-          })
-          .project({ _id: 1 })
-          .toArray();
-
-        const totalEvents = events.length;
-
-        if (totalEvents === 0) {
-          return res.send({
-            totalEvents: 0,
-            totalAttendees: 0,
-            totalSoldTickets: 0,
-            totalRevenue: 0,
-          });
-        }
-
-        const eventIds = events.map((event) => event._id.toString());
-
-        const bookings = await bookingCollection
-          .find({ evetId: { $in: eventIds } })
-          .toArray();
-
-        const paidBookings = bookings.filter(
-          (booking) =>
-            String(booking.paymentStatus || '').toLowerCase() === 'paid'
-        );
-
-        const totalSoldTickets = paidBookings.reduce(
-          (total, booking) => total + (Number(booking.quantity) || 0),
-          0
-        );
-
-        const uniqueAttendees = new Set(
-          paidBookings
-            .map((booking) => booking.attendeeEmail?.toLowerCase())
-            .filter(Boolean)
-        );
-
-        const totalRevenue = paidBookings.reduce((total, booking) => {
-          const amount = Number(
-            String(booking.amount ?? 0).replace(/[$,]/g, '')
-          );
-          return total + (Number.isFinite(amount) ? amount : 0);
-        }, 0);
-
-        return res.send({
-          totalEvents,
-          totalAttendees: uniqueAttendees.size,
-          totalSoldTickets,
-          totalRevenue: Number(totalRevenue.toFixed(2)),
-        });
-      } catch (error) {
-        console.error('ORGANIZER OVERVIEW ERROR:', error);
-        return res.status(500).send({
-          message: 'Failed to load organizer overview statistics',
-        });
-      }
+    const result = await organizationCollection.insertOne({
+      organizationName,
+      logo,
+      website,
+      description,
+      organizerEmail,
+      createdAt: new Date(),
+      status: 'active',
     });
 
-    // ---------- ORGANIZATIONS ----------
-    app.get('/api/organization/:email', async (req, res) => {
-      try {
-        const result = await organizationCollection.findOne({
-          organizerEmail: req.params.email,
-        });
-        res.send(result);
-      } catch (error) {
-        console.error('GET ORGANIZATION ERROR:', error);
-        res.status(500).send({ message: 'Failed to load organization' });
-      }
-    });
+    res.status(201).send(result);
+  } catch (error) {
+    console.error('CREATE ORGANIZATION ERROR:', error);
+    res.status(500).send({ message: 'Failed to create organization' });
+  }
+});
 
-    app.post('/api/organizations', async (req, res) => {
-      try {
-        const { organizationName, logo, website, description, organizerEmail } =
-          req.body;
+app.patch('/api/organizations/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
 
-        const result = await organizationCollection.insertOne({
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: 'Invalid organization ID' });
+    }
+
+    const { organizationName, logo, website, description, organizerEmail } = req.body;
+
+    const result = await organizationCollection.updateOne(
+      { _id: new ObjectId(id) },
+      {
+        $set: {
           organizationName,
           logo,
           website,
           description,
           organizerEmail,
-          createdAt: new Date(),
-          status: 'active',
-        });
-
-        res.status(201).send(result);
-      } catch (error) {
-        console.error('CREATE ORGANIZATION ERROR:', error);
-        res.status(500).send({ message: 'Failed to create organization' });
+          updatedAt: new Date(),
+        },
       }
-    });
+    );
 
-    app.patch('/api/organizations/:id', async (req, res) => {
-      try {
-        const { id } = req.params;
+    res.send(result);
+  } catch (error) {
+    console.error('UPDATE ORGANIZATION ERROR:', error);
+    res.status(500).send({ message: 'Failed to update organization' });
+  }
+});
 
-        if (!ObjectId.isValid(id)) {
-          return res.status(400).send({ message: 'Invalid organization ID' });
-        }
+// ---------- EVENTS ----------
+app.get('/api/events', async (req, res) => {
+  try {
+    const { search, category, location } = req.query;
+    const query = {};
 
-        const { organizationName, logo, website, description, organizerEmail } =
-          req.body;
+    if (search) query.title = { $regex: search, $options: 'i' };
+    if (category) query.category = { $in: category.split(',') };
+    if (location) query.location = location;
 
-        const result = await organizationCollection.updateOne(
-          { _id: new ObjectId(id) },
-          {
-            $set: {
-              organizationName,
-              logo,
-              website,
-              description,
-              organizerEmail,
-              updatedAt: new Date(),
-            },
-          }
-        );
+    const result = await eventsCollection
+      .find(query)
+      .sort({ createdAt: -1 })
+      .toArray();
 
-        res.send(result);
-      } catch (error) {
-        console.error('UPDATE ORGANIZATION ERROR:', error);
-        res.status(500).send({ message: 'Failed to update organization' });
-      }
-    });
+    res.status(200).send(result);
+  } catch (error) {
+    console.error('BROWSE EVENTS ERROR:', error);
+    res.status(500).send({ message: 'Failed to load events' });
+  }
+});
 
-    // ---------- EVENTS ----------
-    app.get('/api/events', async (req, res) => {
-      try {
-        const { search, category, location } = req.query;
-        const query = {};
+app.get('/api/single-events/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
 
-        if (search) query.title = { $regex: search, $options: 'i' };
-        if (category) query.category = { $in: category.split(',') };
-        if (location) query.location = location;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: 'Invalid event ID' });
+    }
 
-        const result = await eventsCollection
-          .find(query)
-          .sort({ createdAt: -1 })
-          .toArray();
+    const result = await eventsCollection.findOne({ _id: new ObjectId(id) });
 
-        res.status(200).send(result);
-      } catch (error) {
-        console.error('BROWSE EVENTS ERROR:', error);
-        res.status(500).send({ message: 'Failed to load events' });
-      }
-    });
+    if (!result) {
+      return res.status(404).send({ message: 'Event not found' });
+    }
 
-    app.get('/api/single-events/:id', async (req, res) => {
-      try {
-        const { id } = req.params;
+    res.send(result);
+  } catch (error) {
+    console.error('GET SINGLE EVENT ERROR:', error);
+    res.status(500).send({ message: 'Failed to load event' });
+  }
+});
 
-        if (!ObjectId.isValid(id)) {
-          return res.status(400).send({ message: 'Invalid event ID' });
-        }
+app.get('/api/events/:email', async (req, res) => {
+  try {
+    const { email } = req.params;
 
-        const result = await eventsCollection.findOne({
-          _id: new ObjectId(id),
-        });
+    const result = await eventsCollection
+      .find({ $or: [{ organizationEmail: email }, { organizerEmail: email }] })
+      .sort({ createdAt: -1 })
+      .toArray();
 
-        if (!result) {
-          return res.status(404).send({ message: 'Event not found' });
-        }
+    res.send(result);
+  } catch (error) {
+    console.error('GET ORGANIZER EVENTS ERROR:', error);
+    res.status(500).send({ message: 'Failed to load organizer events' });
+  }
+});
 
-        res.send(result);
-      } catch (error) {
-        console.error('GET SINGLE EVENT ERROR:', error);
-        res.status(500).send({ message: 'Failed to load event' });
-      }
-    });
+// ---------- ATTENDEE BOOKINGS ----------
+app.get('/api/events/booking/:email', async (req, res) => {
+  try {
+    const result = await bookingCollection
+      .find({ attendeeEmail: req.params.email })
+      .toArray();
 
-    app.get('/api/events/:email', async (req, res) => {
-      try {
-        const { email } = req.params;
+    res.send(result);
+  } catch (error) {
+    console.error('GET BOOKINGS ERROR:', error);
+    res.status(500).send({ message: 'Failed to load bookings' });
+  }
+});
 
-        const result = await eventsCollection
-          .find({
-            $or: [{ organizationEmail: email }, { organizerEmail: email }],
-          })
-          .sort({ createdAt: -1 })
-          .toArray();
-
-        res.send(result);
-      } catch (error) {
-        console.error('GET ORGANIZER EVENTS ERROR:', error);
-        res.status(500).send({ message: 'Failed to load organizer events' });
-      }
-    });
-
-    // ---------- ATTENDEE BOOKINGS ----------
-
-    // ---------- ATTENDEE BOOKINGS ----------
-    app.get('/api/events/booking/:email', async (req, res) => {
-      try {
-        const result = await bookingCollection
-          .find({ attendeeEmail: req.params.email })
-          .toArray();
-
-        res.send(result);
-      } catch (error) {
-        console.error('GET BOOKINGS ERROR:', error);
-        res.status(500).send({
-          message: 'Failed to load bookings',
-        });
-      }
-    });
-
-    // ---------- ORGANIZER BOOKINGS ----------
-   // Organizer Bookings API
+// ---------- ORGANIZER BOOKINGS ----------
 app.get('/api/organizer/bookings/:email', async (req, res) => {
   try {
     const organizerEmail = req.params.email;
 
-    const events = await eventsCollection.find({
-      $or: [
-        { organizerEmail },
-        { organizationEmail: organizerEmail },
-      ],
-    }).toArray();
+    const events = await eventsCollection
+      .find({ $or: [{ organizerEmail }, { organizationEmail: organizerEmail }] })
+      .toArray();
 
     if (!events.length) {
       return res.send([]);
     }
 
-    const eventMap = new Map(
-      events.map(event => [event._id.toString(), event])
-    );
-
+    const eventMap = new Map(events.map((event) => [event._id.toString(), event]));
     const eventIds = [...eventMap.keys()];
 
-    const bookings = await bookingCollection.find({
-      paymentStatus: 'paid',
-      $or: [
-        { eventId: { $in: eventIds } },
-        { evetId: { $in: eventIds } },
-      ],
-    }).sort({ bookingDate: -1 }).toArray();
+    const bookings = await bookingCollection
+      .find({
+        paymentStatus: 'paid',
+        $or: [{ eventId: { $in: eventIds } }, { evetId: { $in: eventIds } }],
+      })
+      .sort({ bookingDate: -1 })
+      .toArray();
 
-    const result = bookings.map(booking => {
+    const result = bookings.map((booking) => {
       const eventId = booking.eventId || booking.evetId;
       const event = eventMap.get(eventId);
 
@@ -736,322 +680,216 @@ app.get('/api/organizer/bookings/:email', async (req, res) => {
     res.send(result);
   } catch (error) {
     console.error('ORGANIZER BOOKINGS ERROR:', error);
-    res.status(500).send({
-      message: 'Failed to load organizer bookings',
-    });
+    res.status(500).send({ message: 'Failed to load organizer bookings' });
   }
 });
 
+app.post('/api/events', async (req, res) => {
+  try {
+    const data = req.body;
+    const organizerEmail = data.organizerEmail || data.organizationEmail;
 
-// Get all paid bookings for an organizer's events
-// app.get('/api/organizer/bookings/:email', async (req, res) => {
-//   try {
-//     const organizerEmail = decodeURIComponent(req.params.email);
+    if (!organizerEmail) {
+      return res.status(400).send({ message: 'Organizer email is required' });
+    }
 
-//     // Find organizer's events
-//     const events = await eventsCollection
-//       .find({
-//         $or: [
-//           { organizerEmail },
-//           { organizationEmail: organizerEmail },
-//         ],
-//       })
-//       .toArray();
+    const organizer = await usersCollection.findOne({ email: organizerEmail });
 
-//     if (!events.length) {
-//       return res.send([]);
-//     }
+    if (!organizer) {
+      return res.status(404).send({ message: 'Organizer account not found' });
+    }
 
-//     // Create event lookup
-//     const eventMap = new Map(
-//       events.map((event) => [
-//         event._id.toString(),
-//         event,
-//       ])
-//     );
-
-//     const eventIds = [...eventMap.keys()];
-
-//     // Find paid bookings for these events
-//     const bookings = await bookingCollection
-//       .find({
-//         paymentStatus: 'paid',
-//         $or: [
-//           { eventId: { $in: eventIds } },
-//           { evetId: { $in: eventIds } },
-//         ],
-//       })
-//       .sort({ bookingDate: -1 })
-//       .toArray();
-
-//     // Attach event information
-//     const result = bookings.map((booking) => {
-//       const id = booking.eventId || booking.evetId;
-//       const event = eventMap.get(id);
-
-//       return {
-//         _id: booking._id,
-//         eventId: id,
-//         eventTitle: event?.title || booking.eventTitle || 'Event',
-//         attendeeEmail: booking.attendeeEmail,
-//         quantity: Number(booking.quantity || 0),
-//         amount: Number(booking.amount || 0),
-//         bookingDate: booking.bookingDate,
-//         transactionId: booking.transactionId || '',
-//         paymentStatus: booking.paymentStatus,
-//       };
-//     });
-
-//     res.send(result);
-//   } catch (error) {
-//     console.error('ORGANIZER BOOKINGS ERROR:', error);
-//     res.status(500).send({
-//       message: 'Failed to load organizer bookings',
-//     });
-//   }
-// });
-
-
-    app.post('/api/events', async (req, res) => {
-      try {
-        const data = req.body;
-        const organizerEmail = data.organizerEmail || data.organizationEmail;
-
-        if (!organizerEmail) {
-          return res.status(400).send({
-            message: 'Organizer email is required',
-          });
-        }
-
-        const organizer = await usersCollection.findOne({
-          email: organizerEmail,
-        });
-
-        if (!organizer) {
-          return res.status(404).send({
-            message: 'Organizer account not found',
-          });
-        }
-
-        const organizerEventsCount = await eventsCollection.countDocuments({
-          $or: [{ organizerEmail }, { organizationEmail: organizerEmail }],
-        });
-
-        if (!organizer.isPremium && organizerEventsCount >= 3) {
-          return res.status(403).send({
-            message: 'Your free limit is over',
-            premiumRequired: true,
-          });
-        }
-
-        const result = await eventsCollection.insertOne({
-          ...data,
-          ticketPrice: Number(data.ticketPrice),
-          availableSeats: Number(data.availableSeats),
-          organizerEmail,
-          organizationEmail: organizerEmail,
-          status: 'pending',
-          createdAt: new Date(),
-        });
-
-        res.status(201).send({
-          message: 'Event created successfully',
-          insertedId: result.insertedId,
-        });
-      } catch (error) {
-        console.error('CREATE EVENT ERROR:', error);
-        res.status(500).send({ message: 'Failed to create event' });
-      }
+    const organizerEventsCount = await eventsCollection.countDocuments({
+      $or: [{ organizerEmail }, { organizationEmail: organizerEmail }],
     });
 
-    app.patch('/api/events/:id', async (req, res) => {
-      try {
-        const { id } = req.params;
-        const {
-          organizerEmail,
-          title,
-          banner,
+    if (!organizer.isPremium && organizerEventsCount >= 3) {
+      return res.status(403).send({
+        message: 'Your free limit is over',
+        premiumRequired: true,
+      });
+    }
+
+    const result = await eventsCollection.insertOne({
+      ...data,
+      ticketPrice: Number(data.ticketPrice),
+      availableSeats: Number(data.availableSeats),
+      organizerEmail,
+      organizationEmail: organizerEmail,
+      status: 'pending',
+      createdAt: new Date(),
+    });
+
+    res.status(201).send({
+      message: 'Event created successfully',
+      insertedId: result.insertedId,
+    });
+  } catch (error) {
+    console.error('CREATE EVENT ERROR:', error);
+    res.status(500).send({ message: 'Failed to create event' });
+  }
+});
+
+app.patch('/api/events/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const {
+      organizerEmail,
+      title,
+      banner,
+      category,
+      location,
+      date,
+      ticketPrice,
+      availableSeats,
+      description,
+    } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: 'Invalid event ID' });
+    }
+
+    if (!organizerEmail) {
+      return res.status(400).send({ message: 'Organizer email is required' });
+    }
+
+    const price = Number(ticketPrice);
+    const seats = Number(availableSeats);
+
+    if (
+      !title?.trim() ||
+      !banner?.trim() ||
+      !category ||
+      !location ||
+      !date ||
+      !description?.trim() ||
+      !Number.isFinite(price) ||
+      price < 0 ||
+      !Number.isInteger(seats) ||
+      seats < 1
+    ) {
+      return res.status(400).send({ message: 'Please provide valid event information' });
+    }
+
+    const result = await eventsCollection.updateOne(
+      {
+        _id: new ObjectId(id),
+        $or: [{ organizationEmail: organizerEmail }, { organizerEmail }],
+      },
+      {
+        $set: {
+          title: title.trim(),
+          banner: banner.trim(),
           category,
           location,
           date,
-          ticketPrice,
-          availableSeats,
-          description,
-        } = req.body;
-
-        if (!ObjectId.isValid(id)) {
-          return res.status(400).send({ message: 'Invalid event ID' });
-        }
-
-        if (!organizerEmail) {
-          return res.status(400).send({
-            message: 'Organizer email is required',
-          });
-        }
-
-        const price = Number(ticketPrice);
-        const seats = Number(availableSeats);
-
-        if (
-          !title?.trim() ||
-          !banner?.trim() ||
-          !category ||
-          !location ||
-          !date ||
-          !description?.trim() ||
-          !Number.isFinite(price) ||
-          price < 0 ||
-          !Number.isInteger(seats) ||
-          seats < 1
-        ) {
-          return res.status(400).send({
-            message: 'Please provide valid event information',
-          });
-        }
-
-        const result = await eventsCollection.updateOne(
-          {
-            _id: new ObjectId(id),
-            $or: [{ organizationEmail: organizerEmail }, { organizerEmail }],
-          },
-          {
-            $set: {
-              title: title.trim(),
-              banner: banner.trim(),
-              category,
-              location,
-              date,
-              ticketPrice: price,
-              availableSeats: seats,
-              description: description.trim(),
-              updatedAt: new Date(),
-            },
-          }
-        );
-
-        if (result.matchedCount === 0) {
-          return res.status(404).send({
-            message: 'Event not found or you do not own this event',
-          });
-        }
-
-        res.send({
-          message: 'Event updated successfully',
-          modifiedCount: result.modifiedCount,
-        });
-      } catch (error) {
-        console.error('UPDATE EVENT ERROR:', error);
-        res.status(500).send({ message: 'Failed to update event' });
+          ticketPrice: price,
+          availableSeats: seats,
+          description: description.trim(),
+          updatedAt: new Date(),
+        },
       }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({
+        message: 'Event not found or you do not own this event',
+      });
+    }
+
+    res.send({
+      message: 'Event updated successfully',
+      modifiedCount: result.modifiedCount,
     });
-
-    app.delete('/api/events/:id', async (req, res) => {
-      try {
-        const { id } = req.params;
-
-        if (!ObjectId.isValid(id)) {
-          return res.status(400).send({ message: 'Invalid event ID' });
-        }
-
-        const result = await eventsCollection.deleteOne({
-          _id: new ObjectId(id),
-        });
-
-        res.send(result);
-      } catch (error) {
-        console.error('DELETE EVENT ERROR:', error);
-        res.status(500).send({ message: 'Failed to delete event' });
-      }
-    });
-
-    // ---------- PREMIUM CHECKOUT ----------
-    app.post('/api/stripe/create-premium-checkout', async (req, res) => {
-      try {
-        if (!stripe) {
-          return res.status(500).send({
-            message: 'Stripe secret key is missing',
-          });
-        }
-
-        const { organizerEmail } = req.body;
-
-        if (!organizerEmail) {
-          return res.status(400).send({
-            message: 'Organizer email is required',
-          });
-        }
-
-        const organizer = await usersCollection.findOne({
-          email: organizerEmail,
-        });
-
-        if (!organizer) {
-          return res.status(404).send({
-            message: 'Organizer account not found',
-          });
-        }
-
-        if (organizer.isPremium) {
-          return res.status(400).send({
-            message: 'Organizer is already Premium',
-          });
-        }
-
-        const frontendUrl =
-          process.env.FRONTEND_URL || 'http://localhost:3000';
-
-        const session = await stripe.checkout.sessions.create({
-          mode: 'payment',
-          customer_email: organizerEmail,
-          line_items: [
-            {
-              price_data: {
-                currency: 'usd',
-                product_data: {
-                  name: 'Ticketo Organizer Premium',
-                  description: 'One-time payment for unlimited event creation',
-                },
-                unit_amount: 4900,
-              },
-              quantity: 1,
-            },
-          ],
-          metadata: { purpose: 'organizer_premium', organizerEmail },
-          success_url: `${frontendUrl}/dashboard/organizer/premium/success?session_id={CHECKOUT_SESSION_ID}`,
-          cancel_url: `${frontendUrl}/dashboard/organizer/premium?canceled=true`,
-        });
-
-        res.status(200).send({ url: session.url });
-      } catch (error) {
-        console.error('CREATE CHECKOUT ERROR:', error);
-        res.status(500).send({
-          message: 'Could not create Stripe Checkout Session',
-        });
-      }
-    });
-
-    // ---------- PAYMENT HISTORY ----------
-    app.get('/api/payment/:email', async (req, res) => {
-      try {
-        const result = await paymentCollection
-          .find({ userEmail: req.params.email })
-          .sort({ paidAt: -1 })
-          .toArray();
-        res.send(result);
-      } catch (error) {
-        console.error('GET PAYMENT HISTORY ERROR:', error);
-        res.status(500).send({ message: 'Failed to load payments' });
-      }
-    });
-
-    console.log('MongoDB and API routes are ready!');
   } catch (error) {
-    console.error('MongoDB/API SETUP ERROR:', error);
-    throw error;
+    console.error('UPDATE EVENT ERROR:', error);
+    res.status(500).send({ message: 'Failed to update event' });
   }
-}
+});
 
-run().catch(console.dir);
+app.delete('/api/events/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: 'Invalid event ID' });
+    }
+
+    const result = await eventsCollection.deleteOne({ _id: new ObjectId(id) });
+
+    res.send(result);
+  } catch (error) {
+    console.error('DELETE EVENT ERROR:', error);
+    res.status(500).send({ message: 'Failed to delete event' });
+  }
+});
+
+// ---------- PREMIUM CHECKOUT ----------
+app.post('/api/stripe/create-premium-checkout', async (req, res) => {
+  try {
+    if (!stripe) {
+      return res.status(500).send({ message: 'Stripe secret key is missing' });
+    }
+
+    const { organizerEmail } = req.body;
+
+    if (!organizerEmail) {
+      return res.status(400).send({ message: 'Organizer email is required' });
+    }
+
+    const organizer = await usersCollection.findOne({ email: organizerEmail });
+
+    if (!organizer) {
+      return res.status(404).send({ message: 'Organizer account not found' });
+    }
+
+    if (organizer.isPremium) {
+      return res.status(400).send({ message: 'Organizer is already Premium' });
+    }
+
+    const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
+
+    const session = await stripe.checkout.sessions.create({
+      mode: 'payment',
+      customer_email: organizerEmail,
+      line_items: [
+        {
+          price_data: {
+            currency: 'usd',
+            product_data: {
+              name: 'Ticketo Organizer Premium',
+              description: 'One-time payment for unlimited event creation',
+            },
+            unit_amount: 4900,
+          },
+          quantity: 1,
+        },
+      ],
+      metadata: { purpose: 'organizer_premium', organizerEmail },
+      success_url: `${frontendUrl}/dashboard/organizer/premium/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${frontendUrl}/dashboard/organizer/premium?canceled=true`,
+    });
+
+    res.status(200).send({ url: session.url });
+  } catch (error) {
+    console.error('CREATE CHECKOUT ERROR:', error);
+    res.status(500).send({ message: 'Could not create Stripe Checkout Session' });
+  }
+});
+
+// ---------- PAYMENT HISTORY ----------
+app.get('/api/payment/:email', async (req, res) => {
+  try {
+    const result = await paymentCollection
+      .find({ userEmail: req.params.email })
+      .sort({ paidAt: -1 })
+      .toArray();
+    res.send(result);
+  } catch (error) {
+    console.error('GET PAYMENT HISTORY ERROR:', error);
+    res.status(500).send({ message: 'Failed to load payments' });
+  }
+});
 
 app.get('/', (req, res) => {
   res.send('Ticketo Backend API is running!');
@@ -1060,3 +898,5 @@ app.get('/', (req, res) => {
 app.listen(port, () => {
   console.log(`Ticketo server listening on port ${port}`);
 });
+
+module.exports = app; // নতুন: Vercel-এর জন্য
